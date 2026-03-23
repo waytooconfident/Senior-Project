@@ -7,7 +7,10 @@ from openai import OpenAI
 from dotenv import load_dotenv
 import torch
 import joblib  # 用於模型的儲存與載入
+import hdbscan
+import os
 load_dotenv()  # 載入環境變數
+API_KEY = os.getenv("API_KEY")
 def vectorize_text_using_Tfidf(texts):
     vectorizer = TfidfVectorizer()
     X = vectorizer.fit_transform(texts)
@@ -31,7 +34,7 @@ def vectorize_text_using_BERT(texts):
 def vectorize_text_using_embeddings(texts):
     client = OpenAI(api_key=API_KEY)
     response = client.embeddings.create(
-        input="Your text string goes here",
+        input=texts,
         model="text-embedding-3-small"
     )
     return response.data[0].embedding
@@ -45,6 +48,8 @@ crime_facts = [
     "詐騙分子以投資為名進行高利貸詐騙。"
 ]
 
+# 2. 向量化犯罪事實文本
+X = vectorize_text_using_Tfidf(crime_facts)
 
 # 3. 將資料分為訓練集和測試集 (80%訓練, 20%測試)
 X_train, X_test = train_test_split(X, test_size=0.2, random_state=42)

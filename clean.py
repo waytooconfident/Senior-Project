@@ -1,115 +1,260 @@
+"""Normalize fraud labels/channels in train_data.json and record.json.
+
+This script reduces hardcoded outcome explosion by combining:
+1) exact alias mapping
+2) keyword-based canonical rules
+3) stop-label filtering
+"""
+
+import argparse
 import os
-import json
-def replace_type(type):
-            x = type
-            if '。' in x:
-                x = x.replace('。', '')
-            if x == '身分盜用':
-                x = '身分盜用詐騙'
-            if x == '假檢警詐騙':
-                x = '警察詐騙'
-            if x == '幫助洗錢':
-                x = '洗錢詐騙'
-            if x == '假客服詐騙':
-                x = '客服詐騙'
-            if x == '假中獎詐騙':
-                x = '中獎詐騙'
-            if x == '假投資詐騙':
-                x = '投資詐騙'
-            if x == '假檢警詐騙':
-                x = '警察詐騙'
-            if x == '假交友投資詐騙' or x == '假冒外國網友詐騙' or x == '假交友誘投資詐騙':
-                x = '交友詐騙'
-            if x == '假援交詐騙':
-                x = '色情詐騙'
-            if x == '偽造有價證券詐騙':
-                x = '證券詐騙'
-            if x == '購物詐欺':
-                x = '購物詐騙'
-            if x == '假投注詐騙':
-                x = '投注詐騙'
-            if x == '幫助洗錢詐騙':
-                x = '洗錢詐騙'
-            if x == '冒用公務員詐騙' or x == '冒用公務員名義詐騙':
-                x = '公務員詐騙'
-            if x == '非法執行醫療業務詐騙':
-                x = '醫療詐騙'
-            return x
-def replace_way(type):
-    x = type
-    if x == '電話':
-        x = '電話通話'
-    if x == 'Line' or x == '即時通訊軟體' or x == '交友通訊軟體' or x == '網路通訊軟體' or x == 'LINE通訊軟體' or x == 'LINE':
-        x = '通訊軟體'
-    if x == 'Instagram社交軟體':
-        x = '社交軟體'
-    if x == '通訊軟體, 網站':
-        x = '通訊軟體'
-    if x == '網站':
-        x = '網路'
-    return x
+from typing import Iterable, Optional
+from json_utils import load_json_if_exists, save_json
+from dotenv import load_dotenv
+
+load_dotenv()
+DATA_DIR_DEFAULT = os.getenv("DATA_DIR", "./data")
+TRAIN_FILENAME_DEFAULT = "train_data.json"
+RECORD_FILENAME_DEFAULT = "record.json"
+
+# Labels that should be removed rather than normalized.
+TRASH_TYPE = {
+    "幫助詐欺詐騙",
+    "詐欺詐騙",
+    "詐欺取財詐騙",
+    "侵占詐騙",
+    "加重詐欺",
+    "詐欺取財",
+    "此內容不涉及詐騙類型",
+    "此內容不涉及詐騙行為",
+    "此事件不涉及任何詐騙類型",
+    "此事件不涉及詐騙犯罪",
+    "通訊軟體詐騙",
+    "詐欺案件",
+    "毒品案件",
+    "即時通訊軟體詐騙",
+    "假交友投資詐騙",
+    "電子郵件詐騙",
+    "侵占詐騙",
+    "詐欺未遂",
+    "詐欺集團詐騙",
+    "幫助詐欺取財詐騙",
+    "加重詐欺取財詐騙",
+    "加重詐欺取財",
+    "幫助詐欺",
+    "此內容涉及詐騙類型：詐欺詐騙",
+    "商業詐騙",
+    "詐欺得利",
+    "傷害罪",
+    "電話詐騙",
+    "竊盜詐騙",
+    "詐欺得利詐騙",
+}
+
+TYPE_ALIAS = { # Make shared typos and variants map to the same label.
+    "身分盜用": "身分盜用詐騙",
+    "假檢警詐騙": "警察詐騙",
+    "幫助洗錢": "洗錢詐騙",
+    "假客服詐騙": "客服詐騙",
+    "假中獎詐騙": "中獎詐騙",
+    "假投資詐騙": "投資詐騙",
+    "假援交詐騙": "色情詐騙",
+    "偽造有價證券詐騙": "證券詐騙",
+    "購物詐欺": "購物詐騙",
+    "假投注詐騙": "投注詐騙",
+    "幫助洗錢詐騙": "洗錢詐騙",
+    "冒用公務員詐騙": "公務員詐騙",
+    "冒用公務員名義詐騙": "公務員詐騙",
+    "非法執行醫療業務詐騙": "醫療詐騙",
+}
+
+# First matching rule wins.
+TYPE_KEYWORD_RULES = [
+    (("交友",), "交友詐騙"),
+    (("外國網友",), "交友詐騙"),
+    (("洗錢",), "洗錢詐騙"),
+    (("投資",), "投資詐騙"),
+    (("客服",), "客服詐騙"),
+    (("中獎",), "中獎詐騙"),
+    (("檢警", "警察"), "警察詐騙"),
+    (("公務員",), "公務員詐騙"),
+    (("證券",), "證券詐騙"),
+    (("援交", "色情"), "色情詐騙"),
+    (("購物",), "購物詐騙"),
+    (("投注",), "投注詐騙"),
+    (("醫療",), "醫療詐騙"),
+]
+
+WAY_ALIAS = {
+    "電話": "電話通話",
+    "Line": "通訊軟體",
+    "LINE": "通訊軟體",
+    "即時通訊軟體": "通訊軟體",
+    "交友通訊軟體": "通訊軟體",
+    "網路通訊軟體": "通訊軟體",
+    "LINE通訊軟體": "通訊軟體",
+    "Instagram社交軟體": "社交軟體",
+    "通訊軟體, 網站": "通訊軟體",
+    "網站": "網路",
+}
+
+WAY_KEYWORD_RULES = [
+    (("line", "通訊", "聊天", "訊息"), "通訊軟體"),
+    (("instagram", "社交"), "社交軟體"),
+    (("電話",), "電話通話"),
+    (("網站", "網頁", "網址", "網路"), "網路"),
+    (("電子郵件", "email", "e-mail"), "電子郵件"),
+]
 
 
-train_data_path = "C:\\Users\\ASUS\\Desktop\\College\\my_project\\train_data.json"
-record_path = "C:\\Users\\ASUS\\Desktop\\College\\my_project\\record.json"
+def normalize_text(value: object) -> str:
+    text = str(value or "")
+    return text.replace("\n", " ").replace("。", "").strip()
 
-with open(train_data_path, "r+") as train_f:
-    train_data = json.load(train_f)
-    trash_class = ["幫助詐欺詐騙", "詐欺詐騙", "詐欺取財詐騙", "侵占詐騙", "加重詐欺", "詐欺取財", 
-                   "此內容不涉及詐騙類型", "此內容不涉及詐騙行為", "此事件不涉及任何詐騙類型",
-                   "此事件不涉及詐騙犯罪", "通訊軟體詐騙", "詐欺案件", "毒品案件", "即時通訊軟體詐騙"
-                   "詐欺取財詐騙", "假交友投資詐騙", "電子郵件詐騙。", "侵占詐騙。", "詐欺未遂",
-                   "詐欺案件", "詐欺集團詐騙", "幫助詐欺取財詐騙", "加重詐欺取財詐騙", "加重詐欺取財",
-                   "此事件不涉及詐騙類型", '幫助詐欺', '詐欺案件', '詐欺未遂', '此內容涉及詐騙類型：詐欺詐騙',
-                   '商業詐騙', '詐欺得利', '即時通訊軟體詐騙', '傷害罪', '電話詐騙', '竊盜詐騙', '詐欺得利詐騙']
-    for trash_type in trash_class:
-        trash_type = trash_type.replace("。", "")
-    # 刪除垃圾 type
-    delete_list = []
-    for case in train_data:
-        # print(train_data[case]["詐騙類型"])
-        for i, type in enumerate(train_data[case]["詐騙類型"]):
-            x = type.replace("。", "")
-            if x in trash_class:
-                train_data[case]['詐騙類型'].remove(type)
-                if len(train_data[case]['詐騙類型']) == 0:
-                    delete_list.append(case)
-                    continue
-            else:
-                train_data[case]['詐騙類型'][i] = replace_type(type)
-    for delete in delete_list:
-        del train_data[delete]
-    
-    # with open(train_data_path, "w") as train_f:
-    #     json.dump(train_data, train_f, ensure_ascii=False, indent=4)
-    
-    # 重新命名 way
-    for case in train_data:
-        for i, way in enumerate(train_data[case]["受害管道"]):
-            train_data[case]["受害管道"][i] = replace_way(way)
-    
-    with open(train_data_path, "w+") as train_f:
-        json.dump(train_data, train_f, ensure_ascii=False, indent=4)
-            
-with open(record_path, "r+") as record_f:
-    record = json.load(record_f)
-    
-    # 刪除垃圾 type(record.json裡的)
-    delete_record_list = []
-    for i, type in enumerate(record['classification']):
-        x = type.replace("。", "")
-        if x in trash_class:
-            delete_record_list.append(type)
-        record['classification'][i] = replace_type(record['classification'][i])
-    for delete_type in delete_record_list:
-        record['classification'].remove(delete_type)
-    record['classification'] = list(set(record['classification'])) # Make each element unique
 
-    # 重新命名 way(record.json裡的)
-    for i, way in enumerate(range(len(record['way']))):
-        record['way'][i] = replace_way(record['way'][i])
-    record['way'] = list(set(record['way'])) # Make each element unique
-    
-    with open(record_path, "w+") as record_f:
-        json.dump(record, record_f, ensure_ascii=False, indent=4)
-                        
+def dedupe_keep_order(items: Iterable[str]) -> list[str]: # Support list, tuple, etc. while keeping order.
+    """Remove duplicates while keeping the original order of items."""
+    seen = set()
+    result = []
+    for item in items:
+        if item not in seen:
+            seen.add(item)
+            result.append(item)
+    return result
+
+
+def keyword_match(text: str, rules: list[tuple[tuple[str, ...], str]]) -> Optional[str]:
+    lowered = text.lower()
+    for keywords, target in rules:
+        if any(keyword in lowered for keyword in keywords):
+            return target
+    return None
+
+
+def normalize_type(value: object) -> Optional[str]:
+    label = normalize_text(value)
+    if not label or label in TRASH_TYPE:
+        return None
+
+    if label in TYPE_ALIAS:
+        return TYPE_ALIAS[label]
+
+    rule_target = keyword_match(label, TYPE_KEYWORD_RULES)
+    if rule_target:
+        return rule_target
+
+    # Keep unknown labels if they still look like a fraud category.
+    if "詐騙" in label:
+        return label
+    return None
+
+
+def normalize_way(value: object) -> Optional[str]:
+    label = normalize_text(value)
+    if not label:
+        return None
+
+    if label in WAY_ALIAS:
+        return WAY_ALIAS[label]
+
+    rule_target = keyword_match(label, WAY_KEYWORD_RULES)
+    if rule_target:
+        return rule_target
+
+    return label
+
+
+def normalize_train_data(train_data: dict) -> dict:
+    cleaned = {}
+
+    for case_id, payload in train_data.items():
+        raw_types = payload.get("詐騙類型", []) # raw_types: Original types generated by LLM.
+        if not isinstance(raw_types, list):
+            raw_types = [raw_types] # Handle cases where the type is a single string instead of a list.
+
+        normalized_types = []
+        for value in raw_types:
+            normalized = normalize_type(value)
+            if normalized:
+                normalized_types.append(normalized)
+
+        clean_types = dedupe_keep_order(normalized_types)
+
+        # Keep only cases with at least one useful fraud type.
+        if not clean_types:
+            continue
+
+        raw_ways = payload.get("受害管道", []) # raw_ways: Original ways generated by LLM.
+        if not isinstance(raw_ways, list):
+            raw_ways = [raw_ways]
+
+        normalized_ways = []
+        for value in raw_ways:
+            normalized = normalize_way(value)
+            if normalized:
+                normalized_ways.append(normalized)
+
+        clean_ways = dedupe_keep_order(normalized_ways)
+
+        payload["詐騙類型"] = clean_types
+        payload["受害管道"] = clean_ways
+        cleaned[case_id] = payload
+
+    return cleaned
+
+
+def normalize_record(record: dict) -> dict:
+    raw_classification = record.get("classification", [])
+    if not isinstance(raw_classification, list):
+        raw_classification = [raw_classification]
+
+    raw_way = record.get("way", [])
+    if not isinstance(raw_way, list):
+        raw_way = [raw_way]
+
+    normalized_classification = []
+    for value in raw_classification:
+        normalized = normalize_type(value)
+        if normalized:
+            normalized_classification.append(normalized)
+
+    normalized_way = []
+    for value in raw_way:
+        normalized = normalize_way(value)
+        if normalized:
+            normalized_way.append(normalized)
+
+    record["classification"] = dedupe_keep_order(normalized_classification)
+    record["way"] = dedupe_keep_order(normalized_way)
+    return record
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description="Clean fraud labels/channels in train_data.json and record.json")
+    parser.add_argument("--data-dir", default=DATA_DIR_DEFAULT, help="Base data directory")
+    parser.add_argument("--train-filename", default=TRAIN_FILENAME_DEFAULT, help="Training JSON filename")
+    parser.add_argument("--record-filename", default=RECORD_FILENAME_DEFAULT, help="Record JSON filename")
+    return parser.parse_args()
+
+
+def main():
+    args = parse_args()
+    train_data_path = os.path.join(args.data_dir, args.train_filename)
+    record_path = os.path.join(args.data_dir, args.record_filename)
+
+    train_data = load_json_if_exists(train_data_path, {})
+    record = load_json_if_exists(record_path, {"classification": [], "way": []})
+
+    cleaned_train_data = normalize_train_data(train_data)
+    cleaned_record = normalize_record(record)
+
+    save_json(train_data_path, cleaned_train_data)
+    save_json(record_path, cleaned_record)
+
+    print(f"Cleaned train data cases: {len(cleaned_train_data)}")
+    print(f"Classification labels: {len(cleaned_record.get('classification', []))}")
+    print(f"Way labels: {len(cleaned_record.get('way', []))}")
+
+
+if __name__ == "__main__":
+    main()
